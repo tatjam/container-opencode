@@ -5,15 +5,20 @@ trap 'exit 1' INT
 
 BUILD=0
 RISKY=0
+SSH_AGENT_FWD=0
+ALLOWLIST=0
 IMAGE=""
 IMAGE_NAME="localhost/opencode-container_opencode-auth-workspace"
-SCRIPT_SRC="${BASH_SOURCE[0]}"
-while [ -L "$SCRIPT_SRC" ]; do
-  SCRIPT_DIR=$( cd -P "$( dirname "$SCRIPT_SRC" )" >/dev/null 2>&1 && pwd )
-  SCRIPT_SRC=$( readlink "$SCRIPT_SRC" )
-  [[ "$SCRIPT_SRC" != /* ]] && SCRIPT_SRC="$SCRIPT_DIR/$SCRIPT_SRC"
+
+SOURCE="${BASH_SOURCE[0]}"
+
+while [ -L "$SOURCE" ]; do
+    SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" > /dev/null 2>&1 && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$SCRIPT_DIR/$SOURCE"
 done
-SCRIPT_DIR=$( cd -P "$( dirname "$SCRIPT_SRC" )" >/dev/null 2>&1 && pwd )
+
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" > /dev/null 2>&1 && pwd)"
 
 usage() {
   cat <<EOF
@@ -26,16 +31,31 @@ Options:
                     are reused from cache)
   -h, --help        Show this help message and exit
   -i, --image NAME  Use the given container image instead of building one
+  --ssh-agent       Forward the host SSH agent (\$SSH_AUTH_SOCK) into the container
   --risky           Allow launching when .agents_mounts.yaml is not ignored
+  --allowlist       Mount only the paths .agentsignore lets through, one by one.
+                    The default mounts the whole directory and hides the ignored
+                    paths on top of it (see below)
   --                Pass everything after -- as arguments to opencode, e.g.
                     -- --session <id>, -- --continue or -- --resume
 
 Files:
-  .agentsignore  Patterns of files/directories to exclude from the container
-                 (format similar to .gitignore)
-  .agents_mounts.yaml  Optional compose override for extra volume mounts
-  .agents_start.sh  Optional script run in the container instead of opencode
-                    (mounted read-only, always excluded from workspace)
+  .agentsignore       Patterns of files/directories to exclude from the container
+                      (format similar to .gitignore)
+  .agents_mounts.yaml Optional compose override for extra volume mounts
+  .agents_start.sh    Optional script run in the container instead of opencode
+                      (mounted read-only, always excluded from workspace)
+
+Mounts:
+  By default the directory is mounted as a whole, so files replaced on the host
+  (editor saves, git checkout/stash, ...) show up in the container and the other
+  way around. The ignored paths are hidden on top of it: directories with an
+  empty tmpfs, files with /dev/null. This hides what exists at launch: an ignored
+  file created later, in a directory that is visible, is not hidden.
+
+  With --allowlist every visible path is mounted on its own, so nothing new is
+  ever visible. The price is that a file replaced on the host (new inode) is
+  not seen by the container anymore until it is relaunched.
 
 Checkpointing:
   To save the current container state as an image, find the running container
@@ -50,7 +70,10 @@ Checkpointing:
 EOF
 }
 
-# Generate volume mounts from .agentsignore, computing minimal spanning set
+# What to mount or to hide, from .agentsignore. One "KIND<TAB>path" per line:
+#   M  bind mount the path (--allowlist: minimal spanning set of what is visible)
+#   D  hide the directory with an empty tmpfs (default)
+#   F  hide the file with /dev/null (default)
 generate_volume_mounts() {
   local work_dir=$1
   local agentsignore="$work_dir/.agentsignore"
@@ -70,14 +93,23 @@ generate_volume_mounts() {
     return 1
   fi
 
-  # .agents_start.sh is never part of the workspace mounts; it is mounted
-  # separately and read-only.
-  local tmp_ignore="$(mktemp)"
+  local mode=mask
+  if [[ $ALLOWLIST -eq 1 ]]; then
+    mode=allowlist
+  fi
+
+  # .agents_start.sh is mounted separately and read-only. With --allowlist it
+  # must not be part of the workspace mounts. By default it is a read-only
+  # mount on top of the whole directory, so it must not be hidden either.
+  local tmp_ignore
+  tmp_ignore="$(mktemp)"
   cat "$agentsignore" > "$tmp_ignore"
-  echo ".agents_start.sh" >> "$tmp_ignore"
+  if [[ $ALLOWLIST -eq 1 ]]; then
+    echo ".agents_start.sh" >> "$tmp_ignore"
+  fi
 
   local status=0
-  WORK_DIR="$work_dir" AGENTSIGNORE="$tmp_ignore" python3 "${SCRIPT_DIR}/fd_helper.py" || status=$?
+  MODE="$mode" WORK_DIR="$work_dir" AGENTSIGNORE="$tmp_ignore" python3 "${SCRIPT_DIR}/fd_helper.py" || status=$?
   rm -f "$tmp_ignore"
   return $status
 }
@@ -98,21 +130,44 @@ generate_compose_override() {
   local opencode_args=("$@")
 
   local agentsignore="$work_dir/.agentsignore"
-  local override_file="$(mktemp -d)/compose.override.yml"
 
-  # Fail if .agentsignore doesn't exist
   if [[ ! -f "$agentsignore" ]]; then
     echo "Error: .agentsignore not found: $agentsignore" >&2
     return 1
   fi
 
-  # Get minimal mount set
+  mkdir -p "${work_dir}/.opencode"
+
+  local override_file
+  override_file="$(mktemp -d)/compose.override.yml"
+
   local mounts_yaml=""
-  while IFS= read -r mount_path; do
-    if [[ -n "$mount_path" ]]; then
-      mounts_yaml+="      - \${CONTEXT}/$mount_path:/workspace/$mount_path"$'\n'
+  local tmpfs_yaml=""
+  if [[ $ALLOWLIST -eq 0 ]]; then
+    # The whole directory, the ignored paths are hidden on top of it
+    mounts_yaml+="      - \${CONTEXT}:/workspace"$'\n'
+  fi
+  while IFS=$'\t' read -r kind mount_path; do
+    if [[ -z "$mount_path" ]]; then
+      continue
     fi
+    case "$kind" in
+      M)
+        if [[ "$mount_path" == "." ]]; then
+          mounts_yaml+="      - \${CONTEXT}:/workspace"$'\n'
+        else
+          mounts_yaml+="      - \${CONTEXT}/$mount_path:/workspace/$mount_path"$'\n'
+        fi
+        ;;
+      F) mounts_yaml+="      - /dev/null:/workspace/$mount_path:ro"$'\n' ;;
+      D) tmpfs_yaml+="      - /workspace/$mount_path"$'\n' ;;
+    esac
   done <<< "$mounts"
+
+  local tmpfs_block=""
+  if [[ -n "$tmpfs_yaml" ]]; then
+    tmpfs_block="    tmpfs:"$'\n'"${tmpfs_yaml}"
+  fi
 
   # Explicit opencode arguments win over .agents_start.sh
   local start_mount=""
@@ -129,6 +184,22 @@ generate_compose_override() {
     start_command="    command: bash /workspace/.agents_start.sh"$'\n'
   fi
 
+  # Optionally forward the host SSH agent
+  local ssh_mount=""
+  local ssh_extra=""
+  if [[ $SSH_AGENT_FWD -eq 1 ]]; then
+    if [[ -z "${SSH_AUTH_SOCK:-}" || ! -S "$SSH_AUTH_SOCK" ]]; then
+      echo "Error: --ssh-agent given but SSH_AUTH_SOCK is unset or not a socket" >&2
+      return 1
+    fi
+    ssh_mount="      - ${SSH_AUTH_SOCK}:/run/ssh-agent.sock"$'\n'
+    ssh_extra="    environment:
+      SSH_AUTH_SOCK: /run/ssh-agent.sock
+    security_opt:
+      - label=disable
+"
+  fi
+
   # Always include config mounts
   cat > "$override_file" <<EOF
 services:
@@ -138,23 +209,29 @@ services:
       - ${OPENCODE_CONFIG_DIR:-~}/.opencode/share:/home/node/.local/share/opencode
       - ${OPENCODE_CONFIG_DIR:-~}/.opencode/state:/home/node/.local/state/opencode
       - ${AVEN_DB_DIR:-~/.local/state/aven/}:/home/node/.local/state/aven/
-${mounts_yaml}${start_mount}${start_command}
+${mounts_yaml}${ssh_mount}${start_mount}${tmpfs_block}${ssh_extra}${start_command}
 EOF
 
   echo "${override_file}"
 }
 
 # Return 0 if .agents_mounts.yaml would be exposed inside the container.
-# It is exposed when the whole workdir (.) or the file itself is mounted.
+# Default: it is exposed unless it is hidden. --allowlist: it is exposed when
+# the whole workdir (.) or the file itself is mounted.
 is_exposed() {
   local mounts=$1
-  grep -qxF "." <<< "$mounts" || grep -qxF ".agents_mounts.yaml" <<< "$mounts"
+  if [[ $ALLOWLIST -eq 1 ]]; then
+    awk -F'\t' '$2 == "." || $2 == ".agents_mounts.yaml" { found = 1 } END { exit !found }' <<< "$mounts"
+  else
+    ! grep -qxF $'F\t.agents_mounts.yaml' <<< "$mounts"
+  fi
 }
 
 # Generate compose override to use a specific image instead of building
 generate_image_override() {
   local image=$1
-  local override_file="$(mktemp -d)/compose.image.yml"
+  local override_file
+  override_file="$(mktemp -d)/compose.image.yml"
   cat > "$override_file" <<EOF
 services:
   opencode-auth-workspace:
@@ -178,6 +255,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --risky)
       RISKY=1
+      shift
+      ;;
+    --ssh-agent)
+      SSH_AGENT_FWD=1
+      shift
+      ;;
+    --allowlist)
+      ALLOWLIST=1
       shift
       ;;
     --)
@@ -215,9 +300,9 @@ cd "$WORKING_DIR" || exit 1
 
 mkdir -p .opencode
 
-# Generate compose override with selective mounts if .agentsignore exists
-MOUNTS=$(generate_volume_mounts "$WORKING_DIR")
-OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${OPENCODE_ARGS[@]+"${OPENCODE_ARGS[@]}"})
+# Generate compose override with selective mounts
+MOUNTS=$(generate_volume_mounts "$WORKING_DIR") || exit 1
+OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${OPENCODE_ARGS[@]+"${OPENCODE_ARGS[@]}"}) || exit 1
 
 # Compose files: base + optional override
 COMPOSE_FILES=("-f" "$RUN_DIR/compose.yml" "-f" "$OVERRIDE_FILE")
