@@ -35,7 +35,7 @@ Options:
                     are reused from cache)
   -h, --help        Show this help message and exit
   -i, --image NAME  Use the given container image instead of building one
-  --harness NAME    Harness to run: opencode (default) or cecli
+  --harness NAME    Harness to run: opencode (default), cecli or pi
   --git-name NAME   Set git user.name inside the container (default: the git
                     identity for the target directory on the host)
   --git-email EMAIL Set git user.email inside the container (default: the git
@@ -74,6 +74,9 @@ Harnesses:
             ~/.config/cecli (mounted at ~/.cecli in the container) and
             ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
             workspace.
+  pi        Runs the Pi coding agent. Host config and state are read from
+            ~/.pi/agent (mounted at the same path in the container).
+            Project state is kept in .pi/ in the workspace.
 
 Mounts:
   By default the directory is mounted as a whole, so files replaced on the host
@@ -369,6 +372,11 @@ generate_compose_override() {
       fi
       harness_program="cecli"
       ;;
+    pi)
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.pi/agent:/home/node/.pi/agent"$'\n'
+      harness_program="pi"
+      harness_default_args=()
+      ;;
   esac
 
   # Explicit harness arguments win over .agents_start.sh
@@ -571,8 +579,9 @@ fi
 case "$HARNESS" in
   opencode) STATE_DIR=".opencode" ;;
   cecli) STATE_DIR=".cecli" ;;
+  pi) STATE_DIR=".pi" ;;
   *)
-    echo "Error: unknown harness: $HARNESS (expected opencode or cecli)" >&2
+    echo "Error: unknown harness: $HARNESS (expected opencode, cecli or pi)" >&2
     exit 1
     ;;
 esac

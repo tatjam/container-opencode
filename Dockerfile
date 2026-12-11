@@ -20,6 +20,7 @@ RUN npm install -g vscode-langservers-extracted
 RUN npm install -g yaml-language-server
 RUN uv tool install pyright
 RUN npm install -g opencode-ai@${OPENCODE_VERSION}
+RUN npm install -g @earendil-works/pi-coding-agent
 
 # ---- cecli CLI ----
 FROM docker.io/library/node:20 AS cecli
