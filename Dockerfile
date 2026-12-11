@@ -65,6 +65,15 @@ USER node
 RUN curl -fsSL https://raw.githubusercontent.com/raine/aven/main/scripts/install | bash
 RUN /home/node/.local/bin/aven update --yes
 
+# ---- Helix editor ----
+FROM docker.io/library/node:20 AS helix
+ARG HELIX_VERSION=25.01.1
+RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
+  && apt-get clean && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL "https://github.com/helix-editor/helix/releases/download/${HELIX_VERSION}/helix-${HELIX_VERSION}-x86_64-linux.tar.xz" \
+  | tar -xJ -C /opt \
+  && mv /opt/helix-${HELIX_VERSION}-x86_64-linux /opt/helix
+
 # ---- Nim + nimlangserver ----
 FROM docker.io/library/node:20 AS nim
 RUN apt-get update && apt-get install -y --no-install-recommends git \
@@ -122,13 +131,15 @@ COPY --from=julia /home/node/.juliaup /home/node/.juliaup
 COPY --from=aven /home/node/.local /home/node/.local
 COPY --from=nim /home/node/.choosenim /home/node/.choosenim
 COPY --from=nim /home/node/.nimble /home/node/.nimble
+COPY --from=helix /opt/helix /opt/helix
 
 ENV DEVCONTAINER=true \
     NPM_CONFIG_PREFIX=/usr/local/share/npm-global \
     UV_LINK_MODE=copy \
     UV_TOOL_DIR=/usr/local/share/uv-tools \
     UV_TOOL_BIN_DIR=/usr/local/bin
-ENV PATH=$PATH:/usr/local/share/npm-global/bin:/opt/cecli-tools/bin:/usr/local/go/bin:/home/node/.cargo/bin:/home/node/.elan/bin:/home/node/go/bin:/home/node/.juliaup/bin:/home/node/.local/bin:/home/node/.nimble/bin
+ENV PATH=$PATH:/usr/local/share/npm-global/bin:/opt/cecli-tools/bin:/usr/local/go/bin:/home/node/.cargo/bin:/home/node/.elan/bin:/home/node/go/bin:/home/node/.juliaup/bin:/home/node/.local/bin:/home/node/.nimble/bin:/opt/helix
+ENV HELIX_RUNTIME=/opt/helix/runtime
 
 # Fix messy permissions
 RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
