@@ -75,7 +75,7 @@ Harnesses:
             ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
             workspace.
   pi        Runs the Pi coding agent. Host config and state are read from
-            ~/.pi/agent (mounted at the same path in the container).
+            ~/.config/pi (mounted at ~/.pi/agent in the container).
             Project state is kept in .pi/ in the workspace.
 
 Mounts:
@@ -373,7 +373,7 @@ generate_compose_override() {
       harness_program="cecli"
       ;;
     pi)
-      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.pi/agent:/home/node/.pi/agent"$'\n'
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.config/pi:/home/node/.pi/agent"$'\n'
       harness_program="pi"
       harness_default_args=()
       ;;
