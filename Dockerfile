@@ -122,6 +122,10 @@ COPY --from=node-tools /usr/local/share/npm-global /usr/local/share/npm-global
 COPY --from=node-tools /usr/local/share/uv-tools /usr/local/share/uv-tools
 COPY --from=node-tools /usr/local/share/uv-tools/bin/ /usr/local/bin/
 COPY --from=cecli /opt/cecli-tools /opt/cecli-tools
+# xclip shim: pyperclip "clipboard" via OSC 52 escape sequences (no X11 needed;
+# works over SSH and in containers). Requires DISPLAY set so pyperclip picks
+# its xclip backend, hence the ENV below.
+COPY bin/xclip /opt/cecli-tools/bin/xclip
 COPY --from=rust /home/node/.cargo /home/node/.cargo
 COPY --from=rust /home/node/.rustup /home/node/.rustup
 COPY --from=golang /usr/local/go /usr/local/go
@@ -140,6 +144,9 @@ ENV DEVCONTAINER=true \
     UV_TOOL_BIN_DIR=/usr/local/bin
 ENV PATH=$PATH:/usr/local/share/npm-global/bin:/opt/cecli-tools/bin:/usr/local/go/bin:/home/node/.cargo/bin:/home/node/.elan/bin:/home/node/go/bin:/home/node/.juliaup/bin:/home/node/.local/bin:/home/node/.nimble/bin:/opt/helix
 ENV HELIX_RUNTIME=/opt/helix/runtime
+# Dummy DISPLAY so pyperclip selects the xclip backend, which our OSC 52
+# shim implements. Harmless: no X server is used.
+ENV DISPLAY=:0
 
 # Fix messy permissions
 RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
