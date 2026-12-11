@@ -9,6 +9,7 @@ SSH_AGENT_FWD=0
 ALLOWLIST=0
 HARNESS="opencode"
 IMAGE=""
+ADD_MOUNTS=()
 IMAGE_NAME="localhost/opencode-container_opencode-auth-workspace"
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -34,12 +35,23 @@ Options:
   -i, --image NAME  Use the given container image instead of building one
   --harness NAME    Harness to run: opencode (default) or cecli
   --ssh-agent       Forward the host SSH agent (\$SSH_AUTH_SOCK) into the container
+  -m, --add-mount SPEC
+                    Add a host folder to .agents_mounts.yaml (created if missing,
+                    and listed in .agentsignore) and continue. Can be repeated.
+                    SPEC is SRC[:DEST[:ro]]. DEST defaults to /mnt/<name of SRC>.
+                    A .agentsignore or .llmignore in SRC is applied.
   --risky           Allow launching when .agents_mounts.yaml is not ignored
   --allowlist       Mount only the paths .agentsignore lets through, one by one.
                     The default mounts the whole directory and hides the ignored
                     paths on top of it (see below)
   --                Pass everything after -- as arguments to the harness, e.g.
                     -- --session <id> for opencode
+
+Git worktrees:
+  If the directory is a linked git worktree (its .git is a file), the main
+  repository's .git directory is mounted at its host path, so git works inside
+  the container. The main worktree's files are not mounted. hooks/ and config
+  are read-only, as the host runs them.
 
 Files:
   .agentsignore       Patterns of files/directories to exclude from the container
@@ -124,6 +136,154 @@ generate_volume_mounts() {
   return $status
 }
 
+# Add a folder to <work_dir>/.agents_mounts.yaml, creating the file if needed.
+# SPEC is SRC[:DEST[:ro]]; DEST defaults to /mnt/<basename of SRC>.
+add_mount() {
+  local work_dir=$1
+  local spec=$2
+  local mounts_file="$work_dir/.agents_mounts.yaml"
+  local agentsignore="$work_dir/.agentsignore"
+
+  local src dest opts=""
+  IFS=: read -r src dest opts <<< "$spec"
+  if [[ -z "$src" || ( -n "$opts" && "$opts" != "ro" ) ]]; then
+    echo "Error: invalid mount spec '$spec' (expected SRC[:DEST[:ro]])" >&2
+    return 1
+  fi
+  if [[ ! -d "$src" ]]; then
+    echo "Error: not a directory: $src" >&2
+    return 1
+  fi
+  src="$(cd "$src" && pwd -P)"
+  dest="${dest:-/mnt/$(basename "$src")}"
+  if [[ "$dest" != /* ]]; then
+    echo "Error: mount destination must be an absolute path: $dest" >&2
+    return 1
+  fi
+  local entry="$src:$dest"
+  if [[ -n "$opts" ]]; then
+    entry+=":$opts"
+  fi
+
+  # The mounts file must stay hidden from the container
+  if [[ ! -f "$agentsignore" ]]; then
+    echo "Error: .agentsignore not found: $agentsignore" >&2
+    return 1
+  fi
+  if ! grep -qxF '.agents_mounts.yaml' "$agentsignore"; then
+    if [[ -n "$(tail -c1 "$agentsignore")" ]]; then echo >> "$agentsignore"; fi
+    echo '.agents_mounts.yaml' >> "$agentsignore"
+    echo "Added .agents_mounts.yaml to .agentsignore"
+  fi
+
+  if [[ ! -f "$mounts_file" ]]; then
+    printf '%s\n' 'services:' '  opencode-auth-workspace:' '    volumes:' > "$mounts_file"
+    echo "Created $mounts_file"
+  fi
+
+  if grep -qxF "      - $entry" "$mounts_file"; then
+    echo "Already mounted: $entry"
+    return 0
+  fi
+
+  # Appending only works if the volume list is the last thing in the file
+  local last
+  last="$(grep -v '^[[:space:]]*$' "$mounts_file" | tail -n1)"
+  if [[ ! "$last" =~ ^[[:space:]]+-[[:space:]] && ! "$last" =~ ^[[:space:]]+volumes:[[:space:]]*$ ]]; then
+    echo "Error: cannot append to $mounts_file, add this line to its volumes by hand:" >&2
+    echo "      - $entry" >&2
+    return 1
+  fi
+  if [[ -n "$(tail -c1 "$mounts_file")" ]]; then echo >> "$mounts_file"; fi
+  echo "      - $entry" >> "$mounts_file"
+  echo "Added mount: $entry"
+}
+
+# If work_dir is a linked git worktree, print the compose volume lines that make
+# git work inside the container: the main repository's .git directory, at its
+# host path (the worktree's .git file points there by absolute path). The main
+# worktree's files are not mounted. hooks/ and config are read-only because
+# the host executes/reads them.
+worktree_mounts() {
+  local work_dir=$1
+  local dotgit="$work_dir/.git"
+  [[ -f "$dotgit" ]] || return 0
+
+  local gitdir common
+  gitdir="$(sed -n 's/^gitdir: //p' "$dotgit" | head -n1)"
+  if [[ "$gitdir" != /* || ! -d "$gitdir" ]]; then
+    echo "Warning: cannot resolve worktree gitdir '$gitdir', git will not work in the container" >&2
+    return 0
+  fi
+  if [[ -f "$gitdir/commondir" ]]; then
+    common="$(cd "$gitdir/$(cat "$gitdir/commondir")" && pwd)"
+  else
+    common="$gitdir"
+  fi
+  echo "Mounting git dir of the main repository: $common" >&2
+
+  echo "      - $common:$common"
+  [[ -d "$common/hooks" ]] && echo "      - $common/hooks:$common/hooks:ro"
+  [[ -f "$common/config" ]] && echo "      - $common/config:$common/config:ro"
+  return 0
+}
+
+# Print a compose override that hides the paths ignored by an .agentsignore or
+# .llmignore inside host folders mounted through .agents_mounts.yaml. Uses the
+# same /dev/null and tmpfs masks as the main workspace, so new files in visible
+# directories still show up.
+extra_mount_masks() {
+  local work_dir=$1
+  local mounts_file="$work_dir/.agents_mounts.yaml"
+  [[ -f "$mounts_file" ]] || return 0
+
+  local volumes_yaml=""
+  local tmpfs_yaml=""
+  local line src dest candidate ignore entries kind rel
+  while IFS= read -r line; do
+    # Short-syntax volume entry: SRC:DEST[:ro]
+    if [[ ! "$line" =~ ^[[:space:]]*-[[:space:]]+([^:]+):([^:]+)(:ro)?[[:space:]]*$ ]]; then
+      continue
+    fi
+    src="${BASH_REMATCH[1]}"
+    dest="${BASH_REMATCH[2]}"
+    [[ -d "$src" ]] || continue
+
+    ignore=""
+    for candidate in "$src/.agentsignore" "$src/.llmignore"; do
+      if [[ -f "$candidate" ]]; then
+        ignore="$candidate"
+        break
+      fi
+    done
+    [[ -n "$ignore" ]] || continue
+
+    if ! entries="$(MODE=mask WORK_DIR="$src" AGENTSIGNORE="$ignore" python3 "${SCRIPT_DIR}/fd_helper.py")"; then
+      return 1
+    fi
+    while IFS=$'\t' read -r kind rel; do
+      if [[ -z "$rel" ]]; then
+        continue
+      fi
+      case "$kind" in
+        F) volumes_yaml+="      - /dev/null:$dest/$rel:ro"$'\n' ;;
+        D) tmpfs_yaml+="      - $dest/$rel"$'\n' ;;
+      esac
+    done <<< "$entries"
+  done < "$mounts_file"
+
+  if [[ -z "$volumes_yaml" && -z "$tmpfs_yaml" ]]; then
+    return 0
+  fi
+  printf 'services:\n  opencode-auth-workspace:\n'
+  if [[ -n "$volumes_yaml" ]]; then
+    printf '    volumes:\n%s' "$volumes_yaml"
+  fi
+  if [[ -n "$tmpfs_yaml" ]]; then
+    printf '    tmpfs:\n%s' "$tmpfs_yaml"
+  fi
+}
+
 # Quote a string for use inside a YAML flow sequence
 yaml_quote() {
   local s=$1
@@ -175,6 +335,12 @@ generate_compose_override() {
   local tmpfs_block=""
   if [[ -n "$tmpfs_yaml" ]]; then
     tmpfs_block="    tmpfs:"$'\n'"${tmpfs_yaml}"
+  fi
+
+  local worktree_yaml
+  worktree_yaml="$(worktree_mounts "$work_dir")"
+  if [[ -n "$worktree_yaml" ]]; then
+    mounts_yaml+="${worktree_yaml}"$'\n'
   fi
 
   # Harness-specific persistent folders from the host, and the default command.
@@ -294,6 +460,14 @@ while [[ $# -gt 0 ]]; do
       ALLOWLIST=1
       shift
       ;;
+    -m|--add-mount)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --add-mount requires an argument" >&2
+        exit 1
+      fi
+      ADD_MOUNTS+=("$2")
+      shift 2
+      ;;
     --harness)
       if [[ $# -lt 2 ]]; then
         echo "Error: --harness requires an argument" >&2
@@ -347,6 +521,10 @@ esac
 
 mkdir -p "$STATE_DIR"
 
+for spec in ${ADD_MOUNTS[@]+"${ADD_MOUNTS[@]}"}; do
+  add_mount "$WORKING_DIR" "$spec" || exit 1
+done
+
 # Generate compose override with selective mounts
 MOUNTS=$(generate_volume_mounts "$WORKING_DIR") || exit 1
 OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${HARNESS_ARGS[@]+"${HARNESS_ARGS[@]}"}) || exit 1
@@ -355,6 +533,7 @@ OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${HARNESS_ARG
 COMPOSE_FILES=("-f" "$RUN_DIR/compose.yml" "-f" "$OVERRIDE_FILE")
 
 # Add per-project extra mounts if .agents_mounts.yaml exists
+MASKS_OVERRIDE=""
 MOUNTS_FILE="$WORKING_DIR/.agents_mounts.yaml"
 if [[ -f "$MOUNTS_FILE" ]]; then
   if is_exposed "$MOUNTS"; then
@@ -368,6 +547,14 @@ if [[ -f "$MOUNTS_FILE" ]]; then
     echo "Warning: .agents_mounts.yaml is not in .agentsignore (--risky given)." >&2
   fi
   COMPOSE_FILES+=("-f" "$MOUNTS_FILE")
+
+  # Hide ignored paths inside the extra mounts, on top of the raw mounts
+  MASKS_YAML="$(extra_mount_masks "$WORKING_DIR")" || exit 1
+  if [[ -n "$MASKS_YAML" ]]; then
+    MASKS_OVERRIDE="$(mktemp -d)/compose.masks.yml"
+    printf '%s\n' "$MASKS_YAML" > "$MASKS_OVERRIDE"
+    COMPOSE_FILES+=("-f" "$MASKS_OVERRIDE")
+  fi
 fi
 
 # Use a specific image instead of building
@@ -388,6 +575,9 @@ fi
 CONTEXT="$WORKING_DIR" OPENCODE_CONTAINER_DIR="$RUN_DIR" OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-$HOME}" podman compose "${COMPOSE_FILES[@]}" --in-pod false run --rm opencode-auth-workspace
 
 rm -f "$OVERRIDE_FILE"
+if [[ -n "$MASKS_OVERRIDE" ]]; then
+  rm -f "$MASKS_OVERRIDE"
+fi
 if [[ -n "$IMAGE_OVERRIDE" ]]; then
   rm -f "$IMAGE_OVERRIDE"
 fi

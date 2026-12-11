@@ -30,6 +30,10 @@ def run_fd(*extra_args):
 
     Files and symlinks are compared because directories themselves do not
     determine whether mounting a directory exposes extra files.
+
+    The scan runs with work_dir as the working directory and "." as the only
+    search root, so ignore-file patterns are matched consistently. With an
+    absolute search root fdfind skips some slash-containing ignore patterns.
     """
     command = [
         "fdfind",
@@ -40,13 +44,13 @@ def run_fd(*extra_args):
         "--type", "l",
         *extra_args,
         ".",
-        str(work_dir),
     ]
 
     try:
         result = subprocess.run(
             command,
             check=True,
+            cwd=str(work_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
