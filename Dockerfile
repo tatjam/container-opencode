@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- Node/Python LSPs, uv, OpenCode CLI ----
-FROM docker.io/library/node:20 AS node-tools
+FROM docker.io/library/node:22 AS node-tools
 
 ARG OPENCODE_VERSION=latest
 
@@ -91,7 +91,7 @@ RUN nimble install -g nimlangserver
 # Final image: system packages first (rarely change), then cheap
 # COPY layers from the stages above.
 ########################################
-FROM docker.io/library/node:20
+FROM docker.io/library/node:22
 
 # System packages, one layer per dep so unchanged ones stay cached
 RUN apt-get update
