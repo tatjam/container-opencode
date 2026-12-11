@@ -21,6 +21,20 @@ RUN npm install -g yaml-language-server
 RUN uv tool install pyright
 RUN npm install -g opencode-ai@${OPENCODE_VERSION}
 
+# ---- cecli CLI ----
+FROM docker.io/library/node:20 AS cecli
+
+ENV UV_LINK_MODE=copy \
+    UV_TOOL_DIR=/opt/cecli-tools \
+    UV_TOOL_BIN_DIR=/opt/cecli-tools/bin
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+  && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN uv tool install --native-tls --python python3 cecli-dev
+
 # ---- Rust + rust-analyzer ----
 FROM docker.io/library/node:20 AS rust
 USER node
@@ -98,6 +112,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --from=node-tools /usr/local/share/npm-global /usr/local/share/npm-global
 COPY --from=node-tools /usr/local/share/uv-tools /usr/local/share/uv-tools
 COPY --from=node-tools /usr/local/share/uv-tools/bin/ /usr/local/bin/
+COPY --from=cecli /opt/cecli-tools /opt/cecli-tools
 COPY --from=rust /home/node/.cargo /home/node/.cargo
 COPY --from=rust /home/node/.rustup /home/node/.rustup
 COPY --from=golang /usr/local/go /usr/local/go
@@ -113,16 +128,16 @@ ENV DEVCONTAINER=true \
     UV_LINK_MODE=copy \
     UV_TOOL_DIR=/usr/local/share/uv-tools \
     UV_TOOL_BIN_DIR=/usr/local/bin
-ENV PATH=$PATH:/usr/local/share/npm-global/bin:/usr/local/go/bin:/home/node/.cargo/bin:/home/node/.elan/bin:/home/node/go/bin:/home/node/.juliaup/bin:/home/node/.local/bin:/home/node/.nimble/bin
+ENV PATH=$PATH:/usr/local/share/npm-global/bin:/opt/cecli-tools/bin:/usr/local/go/bin:/home/node/.cargo/bin:/home/node/.elan/bin:/home/node/go/bin:/home/node/.juliaup/bin:/home/node/.local/bin:/home/node/.nimble/bin
 
 # Fix messy permissions
-RUN mkdir -p /workspace /home/node/.opencode \
+RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
   /home/node/.config/opencode \
   /home/node/.local/share/opencode \
   /home/node/.local/state/opencode \
   /home/node/.cache/uv && \
-  chown -R node:node /workspace /home/node/.opencode /home/node/.config /home/node/.local /home/node/.cache && \
-  chown -R node:node /usr/local/share/uv-tools && \
+  chown -R node:node /workspace /home/node/.opencode /home/node/.cecli /home/node/.config /home/node/.local /home/node/.cache && \
+  chown -R node:node /usr/local/share/uv-tools /opt/cecli-tools && \
   chown node:node /usr/local/bin
 
 RUN chmod 1777 /tmp /var/tmp

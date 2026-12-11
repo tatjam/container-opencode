@@ -7,6 +7,7 @@ BUILD=0
 RISKY=0
 SSH_AGENT_FWD=0
 ALLOWLIST=0
+HARNESS="opencode"
 IMAGE=""
 IMAGE_NAME="localhost/opencode-container_opencode-auth-workspace"
 
@@ -24,27 +25,36 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS] <directory>
 
-Launch a containerized Open Code workspace in the given directory.
+Launch a containerized AI coding workspace in the given directory.
 
 Options:
   -b, --build       Rebuild the image before launching (unchanged layers
                     are reused from cache)
   -h, --help        Show this help message and exit
   -i, --image NAME  Use the given container image instead of building one
+  --harness NAME    Harness to run: opencode (default) or cecli
   --ssh-agent       Forward the host SSH agent (\$SSH_AUTH_SOCK) into the container
   --risky           Allow launching when .agents_mounts.yaml is not ignored
   --allowlist       Mount only the paths .agentsignore lets through, one by one.
                     The default mounts the whole directory and hides the ignored
                     paths on top of it (see below)
-  --                Pass everything after -- as arguments to opencode, e.g.
-                    -- --session <id>, -- --continue or -- --resume
+  --                Pass everything after -- as arguments to the harness, e.g.
+                    -- --session <id> for opencode
 
 Files:
   .agentsignore       Patterns of files/directories to exclude from the container
                       (format similar to .gitignore)
   .agents_mounts.yaml Optional compose override for extra volume mounts
-  .agents_start.sh    Optional script run in the container instead of opencode
+  .agents_start.sh    Optional script run in the container instead of the harness
                       (mounted read-only, always excluded from workspace)
+
+Harnesses:
+  opencode  Runs the OpenCode CLI. Host config, data and state are read from
+            ~/.config/opencode, ~/.opencode/share and ~/.opencode/state.
+            Project state is kept in .opencode/ in the workspace.
+  cecli     Runs the cecli CLI. Host config and state are read from ~/.cecli
+            and ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
+            workspace.
 
 Mounts:
   By default the directory is mounted as a whole, so files replaced on the host
@@ -127,7 +137,7 @@ generate_compose_override() {
   local work_dir=$1
   local mounts=$2
   shift 2
-  local opencode_args=("$@")
+  local harness_args=("$@")
 
   local agentsignore="$work_dir/.agentsignore"
 
@@ -135,8 +145,6 @@ generate_compose_override() {
     echo "Error: .agentsignore not found: $agentsignore" >&2
     return 1
   fi
-
-  mkdir -p "${work_dir}/.opencode"
 
   local override_file
   override_file="$(mktemp -d)/compose.override.yml"
@@ -169,17 +177,41 @@ generate_compose_override() {
     tmpfs_block="    tmpfs:"$'\n'"${tmpfs_yaml}"
   fi
 
-  # Explicit opencode arguments win over .agents_start.sh
+  # Harness-specific persistent folders from the host, and the default command.
+  local config_mounts=""
+  local harness_program=""
+  local harness_default_args=()
+  case "$HARNESS" in
+    opencode)
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.config/opencode:/home/node/.config/opencode"$'\n'
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.opencode/share:/home/node/.local/share/opencode"$'\n'
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.opencode/state:/home/node/.local/state/opencode"$'\n'
+      harness_program="opencode"
+      harness_default_args=(--auto)
+      ;;
+    cecli)
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.cecli:/home/node/.cecli"$'\n'
+      if [[ -f "${OPENCODE_CONFIG_DIR:-$HOME}/.cecli.conf.yml" ]]; then
+        config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.cecli.conf.yml:/home/node/.cecli.conf.yml:ro"$'\n'
+      fi
+      harness_program="cecli"
+      ;;
+  esac
+
+  # Explicit harness arguments win over .agents_start.sh
   local start_mount=""
   local start_command=""
-  if (( ${#opencode_args[@]} )); then
-    local items=""
-    local arg
-    for arg in "${opencode_args[@]}"; do
-      items+="$(yaml_quote "$arg"), "
-    done
-    start_command="    command: [opencode, --auto, ${items%, }]"$'\n'
-  elif [[ -f "$work_dir/.agents_start.sh" ]]; then
+  local items
+  local arg
+  items="$(yaml_quote "$harness_program"), "
+  for arg in "${harness_default_args[@]}"; do
+    items+="$(yaml_quote "$arg"), "
+  done
+  for arg in "${harness_args[@]}"; do
+    items+="$(yaml_quote "$arg"), "
+  done
+  start_command="    command: [${items%, }]"$'\n'
+  if [[ -f "$work_dir/.agents_start.sh" ]] && (( ${#harness_args[@]} == 0 )); then
     start_mount="      - \${CONTEXT}/.agents_start.sh:/workspace/.agents_start.sh:ro"$'\n'
     start_command="    command: bash /workspace/.agents_start.sh"$'\n'
   fi
@@ -200,15 +232,12 @@ generate_compose_override() {
 "
   fi
 
-  # Always include config mounts
+  # Always include harness config mounts and the shared aven state
   cat > "$override_file" <<EOF
 services:
   opencode-auth-workspace:
     volumes:
-      - ${OPENCODE_CONFIG_DIR:-~}/.config/opencode:/home/node/.config/opencode
-      - ${OPENCODE_CONFIG_DIR:-~}/.opencode/share:/home/node/.local/share/opencode
-      - ${OPENCODE_CONFIG_DIR:-~}/.opencode/state:/home/node/.local/state/opencode
-      - ${AVEN_DB_DIR:-~/.local/state/aven/}:/home/node/.local/state/aven/
+${config_mounts}      - ${AVEN_DB_DIR:-~/.local/state/aven/}:/home/node/.local/state/aven/
 ${mounts_yaml}${ssh_mount}${start_mount}${tmpfs_block}${ssh_extra}${start_command}
 EOF
 
@@ -242,7 +271,7 @@ EOF
 
 # Parse arguments
 POSITIONAL_ARGS=()
-OPENCODE_ARGS=()
+HARNESS_ARGS=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     -b|--build)
@@ -265,9 +294,17 @@ while [[ $# -gt 0 ]]; do
       ALLOWLIST=1
       shift
       ;;
+    --harness)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --harness requires an argument" >&2
+        exit 1
+      fi
+      HARNESS="$2"
+      shift 2
+      ;;
     --)
       shift
-      OPENCODE_ARGS=("$@")
+      HARNESS_ARGS=("$@")
       break
       ;;
     -i|--image)
@@ -298,11 +335,21 @@ echo "RUN DIR: $RUN_DIR"
 WORKING_DIR=$( cd "$1" > /dev/null && pwd )
 cd "$WORKING_DIR" || exit 1
 
-mkdir -p .opencode
+# Validate harness and pick its workspace-local state directory
+case "$HARNESS" in
+  opencode) STATE_DIR=".opencode" ;;
+  cecli) STATE_DIR=".cecli" ;;
+  *)
+    echo "Error: unknown harness: $HARNESS (expected opencode or cecli)" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "$STATE_DIR"
 
 # Generate compose override with selective mounts
 MOUNTS=$(generate_volume_mounts "$WORKING_DIR") || exit 1
-OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${OPENCODE_ARGS[@]+"${OPENCODE_ARGS[@]}"}) || exit 1
+OVERRIDE_FILE=$(generate_compose_override "$WORKING_DIR" "$MOUNTS" ${HARNESS_ARGS[@]+"${HARNESS_ARGS[@]}"}) || exit 1
 
 # Compose files: base + optional override
 COMPOSE_FILES=("-f" "$RUN_DIR/compose.yml" "-f" "$OVERRIDE_FILE")
