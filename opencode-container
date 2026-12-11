@@ -10,6 +10,8 @@ ALLOWLIST=0
 HARNESS="opencode"
 IMAGE=""
 ADD_MOUNTS=()
+GIT_NAME="${GIT_NAME:-}"
+GIT_EMAIL="${GIT_EMAIL:-}"
 IMAGE_NAME="localhost/opencode-container_opencode-auth-workspace"
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -34,6 +36,10 @@ Options:
   -h, --help        Show this help message and exit
   -i, --image NAME  Use the given container image instead of building one
   --harness NAME    Harness to run: opencode (default) or cecli
+  --git-name NAME   Set git user.name inside the container (default: the git
+                    identity for the target directory on the host)
+  --git-email EMAIL Set git user.email inside the container (default: the git
+                    identity for the target directory on the host)
   --ssh-agent       Forward the host SSH agent (\$SSH_AUTH_SOCK) into the container
   -m, --add-mount SPEC
                     Add a host folder to .agents_mounts.yaml (created if missing,
@@ -64,8 +70,9 @@ Harnesses:
   opencode  Runs the OpenCode CLI. Host config, data and state are read from
             ~/.config/opencode, ~/.opencode/share and ~/.opencode/state.
             Project state is kept in .opencode/ in the workspace.
-  cecli     Runs the cecli CLI. Host config and state are read from ~/.cecli
-            and ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
+  cecli     Runs the cecli CLI. Host config and state are read from
+            ~/.config/cecli (mounted at ~/.cecli in the container) and
+            ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
             workspace.
 
 Mounts:
@@ -356,7 +363,7 @@ generate_compose_override() {
       harness_default_args=(--auto)
       ;;
     cecli)
-      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.cecli:/home/node/.cecli"$'\n'
+      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.config/cecli:/home/node/.cecli"$'\n'
       if [[ -f "${OPENCODE_CONFIG_DIR:-$HOME}/.cecli.conf.yml" ]]; then
         config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.cecli.conf.yml:/home/node/.cecli.conf.yml:ro"$'\n'
       fi
@@ -384,18 +391,44 @@ generate_compose_override() {
 
   # Optionally forward the host SSH agent
   local ssh_mount=""
-  local ssh_extra=""
   if [[ $SSH_AGENT_FWD -eq 1 ]]; then
     if [[ -z "${SSH_AUTH_SOCK:-}" || ! -S "$SSH_AUTH_SOCK" ]]; then
       echo "Error: --ssh-agent given but SSH_AUTH_SOCK is unset or not a socket" >&2
       return 1
     fi
     ssh_mount="      - ${SSH_AUTH_SOCK}:/run/ssh-agent.sock"$'\n'
-    ssh_extra="    environment:
-      SSH_AUTH_SOCK: /run/ssh-agent.sock
-    security_opt:
-      - label=disable
-"
+  fi
+
+  # Container environment: optional SSH agent and git identity. The git identity
+  # is injected through GIT_CONFIG_* so both commits and `git config user.*` see
+  # it, without writing to the workspace or the host config.
+  local env_yaml=""
+  if [[ $SSH_AGENT_FWD -eq 1 ]]; then
+    env_yaml+="      SSH_AUTH_SOCK: /run/ssh-agent.sock"$'\n'
+  fi
+  local git_config_count=0
+  if [[ -n "$GIT_NAME" ]]; then
+    env_yaml+="      GIT_CONFIG_KEY_${git_config_count}: \"user.name\""$'\n'
+    env_yaml+="      GIT_CONFIG_VALUE_${git_config_count}: $(yaml_quote "$GIT_NAME")"$'\n'
+    git_config_count=$((git_config_count + 1))
+  fi
+  if [[ -n "$GIT_EMAIL" ]]; then
+    env_yaml+="      GIT_CONFIG_KEY_${git_config_count}: \"user.email\""$'\n'
+    env_yaml+="      GIT_CONFIG_VALUE_${git_config_count}: $(yaml_quote "$GIT_EMAIL")"$'\n'
+    git_config_count=$((git_config_count + 1))
+  fi
+  if (( git_config_count > 0 )); then
+    env_yaml="      GIT_CONFIG_COUNT: \"${git_config_count}\""$'\n'"${env_yaml}"
+  fi
+
+  local environment_block=""
+  if [[ -n "$env_yaml" ]]; then
+    environment_block="    environment:"$'\n'"${env_yaml}"
+  fi
+
+  local security_block=""
+  if [[ $SSH_AGENT_FWD -eq 1 ]]; then
+    security_block="    security_opt:"$'\n'"      - label=disable"$'\n'
   fi
 
   # Always include harness config mounts and the shared aven state
@@ -404,7 +437,7 @@ services:
   opencode-auth-workspace:
     volumes:
 ${config_mounts}      - ${AVEN_DB_DIR:-~/.local/state/aven/}:/home/node/.local/state/aven/
-${mounts_yaml}${ssh_mount}${start_mount}${tmpfs_block}${ssh_extra}${start_command}
+${mounts_yaml}${ssh_mount}${start_mount}${tmpfs_block}${environment_block}${security_block}${start_command}
 EOF
 
   echo "${override_file}"
@@ -476,6 +509,22 @@ while [[ $# -gt 0 ]]; do
       HARNESS="$2"
       shift 2
       ;;
+    --git-name)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --git-name requires an argument" >&2
+        exit 1
+      fi
+      GIT_NAME="$2"
+      shift 2
+      ;;
+    --git-email)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --git-email requires an argument" >&2
+        exit 1
+      fi
+      GIT_EMAIL="$2"
+      shift 2
+      ;;
     --)
       shift
       HARNESS_ARGS=("$@")
@@ -508,6 +557,15 @@ echo "RUN DIR: $RUN_DIR"
 
 WORKING_DIR=$( cd "$1" > /dev/null && pwd )
 cd "$WORKING_DIR" || exit 1
+
+# Default the in-container git identity to what git resolves for this directory
+# on the host, unless the caller overrides it.
+if [[ -z "$GIT_NAME" ]]; then
+  GIT_NAME="$(git -C "$WORKING_DIR" config --get user.name 2>/dev/null || true)"
+fi
+if [[ -z "$GIT_EMAIL" ]]; then
+  GIT_EMAIL="$(git -C "$WORKING_DIR" config --get user.email 2>/dev/null || true)"
+fi
 
 # Validate harness and pick its workspace-local state directory
 case "$HARNESS" in
