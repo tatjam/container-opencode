@@ -113,6 +113,7 @@ RUN apt-get install -y --no-install-recommends python3 python3-pip python3-venv
 RUN apt-get install -y --no-install-recommends build-essential
 RUN apt-get install -y --no-install-recommends clangd
 RUN apt-get install -y --no-install-recommends curl
+RUN apt-get install -y --no-install-recommends chromium
 
 RUN apt-get clean && rm -rf /var/lib/apt/lists/*
 
@@ -147,6 +148,10 @@ ENV HELIX_RUNTIME=/opt/helix/runtime
 # Dummy DISPLAY so pyperclip selects the xclip backend, which our OSC 52
 # shim implements. Harmless: no X server is used.
 ENV DISPLAY=:0
+
+# Point browser-harness at the Debian chromium binary
+ENV CHROME_PATH=/usr/bin/chromium
+ENV CHROMIUM_PATH=/usr/bin/chromium
 
 # Fix messy permissions
 RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
