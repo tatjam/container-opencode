@@ -153,6 +153,7 @@ ENV DISPLAY=:0
 # Point browser-harness at the Debian chromium binary
 ENV CHROME_PATH=/usr/bin/chromium
 ENV CHROMIUM_PATH=/usr/bin/chromium
+ENV PI_CLIPBOARD_OSC52=1
 
 # Fix messy permissions
 RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
