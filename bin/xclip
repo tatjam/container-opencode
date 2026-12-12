@@ -45,7 +45,27 @@ if [ "${#b64}" -gt 100000 ]; then
   exit 2
 fi
 
-osc_tty="${OSC52_TTY:-/dev/tty}"
+osc_tty="${OSC52_TTY:-}"
+
+# pi (and similar tools) spawn clipboard helpers detached with no controlling
+# terminal, so /dev/tty is ENXIO there. Fall back to the parent's stdout via
+# /proc/$PPID/fd/1, which re-opens the terminal pi itself writes to.
+if [ -z "$osc_tty" ]; then
+  if ( printf '' > /dev/tty ) 2>/dev/null; then
+    osc_tty="/dev/tty"
+  else
+    parent_fd1_target="$(readlink "/proc/$PPID/fd/1" 2>/dev/null || true)"
+    case "$parent_fd1_target" in
+      /dev/pts/*|/dev/tty*|/dev/console)
+        osc_tty="/proc/$PPID/fd/1"
+        ;;
+    esac
+  fi
+fi
+if [ -z "$osc_tty" ]; then
+  echo "xclip shim: no terminal to write OSC52 to (no tty and parent stdout is not a terminal)" >&2
+  exit 3
+fi
 if ! printf '\033]52;%s;%s\007' "$selection" "$b64" > "$osc_tty" 2>/dev/null; then
   echo "xclip shim: cannot write OSC52 sequence to $osc_tty" >&2
   exit 3
