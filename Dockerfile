@@ -65,7 +65,7 @@ RUN git init -q /home/node/ddocs \
   && git fetch -q --depth 1 origin "${DDOCS_REF}" \
   && git checkout -q --detach FETCH_HEAD \
   && go build -o ddocs ddocs.go \
-  && chmod -R u+w /home/node/.cache/go-build /home/node/go/pkg \
+  && (chmod -R u+w /home/node/.cache/go-build /home/node/go/pkg 2>/dev/null || true) \
   && rm -rf /home/node/.cache/go-build /home/node/go/pkg
 
 # ---- Lean4 via elan (Lean 4 binary acts natively as its own LSP server via `lean --server`) ----
