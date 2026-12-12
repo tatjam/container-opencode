@@ -89,6 +89,12 @@ Mounts:
   ever visible. The price is that a file replaced on the host (new inode) is
   not seen by the container anymore until it is relaunched.
 
+Host tooling:
+  ddocs is built into the image and its docset cache is mounted from
+  \$DDOCS_CACHE_DIR (default ~/.cache/ddoc) at ~/.cache/ddoc in the container.
+  A shared \$AGENTS_DIR (default ~/.agents) is mounted at ~/.agents for every
+  harness, e.g. to keep one skills directory across them.
+
 Checkpointing:
   To save the current container state as an image, find the running container
   and commit it:
@@ -378,6 +384,16 @@ generate_compose_override() {
       harness_default_args=()
       ;;
   esac
+
+  # Shared host state for every harness: the ddocs docset cache and a common
+  # skills directory. ddocs itself is built into the image (see Dockerfile).
+  local ddocs_cache="${DDOCS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ddoc}"
+  mkdir -p "$ddocs_cache"
+  config_mounts+="      - ${ddocs_cache}:/home/node/.cache/ddoc"$'\n'
+
+  local agents_dir="${AGENTS_DIR:-$HOME/.agents}"
+  mkdir -p "$agents_dir"
+  config_mounts+="      - ${agents_dir}:/home/node/.agents"$'\n'
 
   # Explicit harness arguments win over .agents_start.sh
   local start_mount=""

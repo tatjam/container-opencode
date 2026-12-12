@@ -4,6 +4,8 @@ services:
     build:
       context: ${CONTEXT}
       dockerfile: ${OPENCODE_CONTAINER_DIR}/Dockerfile
+      args:
+        DDOCS_REF: ${DDOCS_REF:-master}
     stdin_open: true
     tty: true
     userns_mode: keep-id

@@ -49,6 +49,15 @@ RUN GO_VERSION=$(curl -s https://go.dev/VERSION?m=text | head -n 1) && \
 USER node
 ENV PATH=/usr/local/go/bin:$PATH
 RUN go install golang.org/x/tools/gopls@latest
+# ddocs: DevDocs in the terminal (https://github.com/tatjam/ddocs). Stdlib only.
+# Bump DDOCS_REF to a branch, tag or commit to force a fresh clone past the cache.
+ARG DDOCS_REF=master
+RUN git init -q /home/node/ddocs \
+  && cd /home/node/ddocs \
+  && git remote add origin https://github.com/tatjam/ddocs.git \
+  && git fetch -q --depth 1 origin "${DDOCS_REF}" \
+  && git checkout -q --detach FETCH_HEAD \
+  && go build -o ddocs ddocs.go
 
 # ---- Lean4 via elan (Lean 4 binary acts natively as its own LSP server via `lean --server`) ----
 FROM docker.io/library/node:20 AS lean
@@ -132,6 +141,7 @@ COPY --from=rust /home/node/.cargo /home/node/.cargo
 COPY --from=rust /home/node/.rustup /home/node/.rustup
 COPY --from=golang /usr/local/go /usr/local/go
 COPY --from=golang /home/node/go /home/node/go
+COPY --from=golang /home/node/ddocs/ddocs /usr/local/bin/ddocs
 COPY --from=lean /home/node/.elan /home/node/.elan
 COPY --from=julia /home/node/.juliaup /home/node/.juliaup
 COPY --from=aven /home/node/.local /home/node/.local
@@ -166,6 +176,9 @@ RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
   chown node:node /usr/local/bin
 
 RUN chmod 1777 /tmp /var/tmp
+
+# The tool documents itself as `ddoc`; keep `ddocs` as the canonical binary.
+RUN ln -s /usr/local/bin/ddocs /usr/local/bin/ddoc
 
 ARG USERNAME=node
 
