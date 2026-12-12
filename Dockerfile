@@ -54,6 +54,7 @@ USER node
 ENV PATH=/usr/local/go/bin:$PATH
 # Keep only the installed binary; drop the module/build caches from the layer.
 RUN go install golang.org/x/tools/gopls@latest \
+ && chmod -R u+w /home/node/go/pkg /home/node/.cache/go-build \
  && rm -rf /home/node/go/pkg /home/node/.cache/go-build
 # ddocs: DevDocs in the terminal (https://github.com/tatjam/ddocs). Stdlib only.
 # Bump DDOCS_REF to a branch, tag or commit to force a fresh clone past the cache.
@@ -64,6 +65,7 @@ RUN git init -q /home/node/ddocs \
   && git fetch -q --depth 1 origin "${DDOCS_REF}" \
   && git checkout -q --detach FETCH_HEAD \
   && go build -o ddocs ddocs.go \
+  && chmod -R u+w /home/node/.cache/go-build /home/node/go/pkg \
   && rm -rf /home/node/.cache/go-build /home/node/go/pkg
 
 # ---- Lean4 via elan (Lean 4 binary acts natively as its own LSP server via `lean --server`) ----
