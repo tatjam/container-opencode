@@ -14,13 +14,29 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 RUN mkdir -p /usr/local/share/npm-global && chown -R node:node /usr/local/share/npm-global
 
-RUN npm install -g typescript-language-server
-RUN npm install -g typescript
-RUN npm install -g vscode-langservers-extracted
-RUN npm install -g yaml-language-server
-RUN uv tool install pyright
-RUN npm install -g opencode-ai@${OPENCODE_VERSION}
-RUN npm install -g @earendil-works/pi-coding-agent
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g typescript-language-server
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g typescript
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g vscode-langservers-extracted
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g yaml-language-server
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv tool install pyright
+# opencode's baseline binary is byte-identical to the normal one on this
+# platform; hardlink them so the ~200M binary is stored once.
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g opencode-ai@${OPENCODE_VERSION} \
+  && base=/usr/local/share/npm-global/lib/node_modules/opencode-ai/node_modules \
+  && normal="$base/opencode-linux-x64/bin/opencode" \
+  && baseline="$base/opencode-linux-x64-baseline/bin/opencode" \
+  && if [ -e "$normal" ] && [ -e "$baseline" ] \
+       && [ "$(sha256sum "$normal" | cut -d' ' -f1)" = "$(sha256sum "$baseline" | cut -d' ' -f1)" ]; then \
+       ln -f "$normal" "$baseline"; \
+     fi
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g @earendil-works/pi-coding-agent
 
 # ---- cecli CLI ----
 FROM docker.io/library/node:20 AS cecli
@@ -34,21 +50,26 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-RUN uv tool install --native-tls --python python3 cecli-dev
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv tool install --native-tls --python python3 cecli-dev
 
 # ---- Rust + rust-analyzer ----
 FROM docker.io/library/node:20 AS rust
 USER node
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-RUN /home/node/.cargo/bin/rustup component add rust-analyzer
+# Minimal profile skips the ~930M rust-docs component; add back the tools we use.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+RUN /home/node/.cargo/bin/rustup component add rust-analyzer rustfmt clippy
 
 # ---- Go + gopls ----
 FROM docker.io/library/node:20 AS golang
 RUN GO_VERSION=$(curl -s https://go.dev/VERSION?m=text | head -n 1) && \
-    curl -sSL "https://dl.google.com/go/${GO_VERSION}.linux-amd64.tar.gz" | tar -xz -C /usr/local
+    curl -sSL "https://dl.google.com/go/${GO_VERSION}.linux-amd64.tar.gz" | tar -xz -C /usr/local \
+ && rm -rf /usr/local/go/test /usr/local/go/api /usr/local/go/doc /usr/local/go/misc
 USER node
 ENV PATH=/usr/local/go/bin:$PATH
-RUN go install golang.org/x/tools/gopls@latest
+# Keep only the installed binary; drop the module/build caches from the layer.
+RUN go install golang.org/x/tools/gopls@latest \
+ && rm -rf /home/node/go/pkg /home/node/.cache/go-build
 # ddocs: DevDocs in the terminal (https://github.com/tatjam/ddocs). Stdlib only.
 # Bump DDOCS_REF to a branch, tag or commit to force a fresh clone past the cache.
 ARG DDOCS_REF=master
@@ -57,7 +78,8 @@ RUN git init -q /home/node/ddocs \
   && git remote add origin https://github.com/tatjam/ddocs.git \
   && git fetch -q --depth 1 origin "${DDOCS_REF}" \
   && git checkout -q --detach FETCH_HEAD \
-  && go build -o ddocs ddocs.go
+  && go build -o ddocs ddocs.go \
+  && rm -rf /home/node/.cache/go-build /home/node/go/pkg
 
 # ---- Lean4 via elan (Lean 4 binary acts natively as its own LSP server via `lean --server`) ----
 FROM docker.io/library/node:20 AS lean
@@ -104,9 +126,14 @@ USER node
 # nimble/nim write linker args and other temp files into the CWD,
 # so it must be writable by node
 WORKDIR /home/node
-RUN curl https://nim-lang.org/choosenim/init.sh -sSf | sh -s -- -y
+# Drop choosenim's downloaded archives; the extracted toolchain is enough.
+RUN curl https://nim-lang.org/choosenim/init.sh -sSf | sh -s -- -y \
+ && rm -rf /home/node/.choosenim/downloads
 ENV PATH=/home/node/.nimble/bin:$PATH
-RUN nimble install -g nimlangserver
+# Keep the installed tool and packages; drop nimble's download/build caches.
+RUN nimble install -g nimlangserver \
+ && rm -rf /home/node/.nimble/pkgcache /home/node/.nimble/nimbinaries \
+           /home/node/.nimble/buildtemp /home/node/.nimble/packages_temp.json
 
 ########################################
 # Final image: system packages first (rarely change), then cheap
@@ -114,30 +141,70 @@ RUN nimble install -g nimlangserver
 ########################################
 FROM docker.io/library/node:22
 
-# System packages, one layer per dep so unchanged ones stay cached
-RUN apt-get update
+# System packages, one package per layer so unchanged ones stay cached.  The
+# apt lists and .deb archives live in BuildKit cache mounts, so deleting them
+# does not leave whiteouts/bloat in the image layers.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update
 
-RUN apt-get install -y --no-install-recommends git
-RUN apt-get install -y --no-install-recommends procps
-RUN apt-get install -y --no-install-recommends sudo
-RUN apt-get install -y --no-install-recommends fzf
-RUN apt-get install -y --no-install-recommends zsh
-RUN apt-get install -y --no-install-recommends man-db
-RUN apt-get install -y --no-install-recommends unzip
-RUN apt-get install -y --no-install-recommends gnupg2
-RUN apt-get install -y --no-install-recommends gh
-RUN apt-get install -y --no-install-recommends iptables
-RUN apt-get install -y --no-install-recommends iproute2
-RUN apt-get install -y --no-install-recommends dnsutils
-RUN apt-get install -y --no-install-recommends aggregate
-RUN apt-get install -y --no-install-recommends jq
-RUN apt-get install -y --no-install-recommends python3 python3-pip python3-venv
-RUN apt-get install -y --no-install-recommends build-essential
-RUN apt-get install -y --no-install-recommends clangd
-RUN apt-get install -y --no-install-recommends curl
-RUN apt-get update && apt-get install -y --no-install-recommends chromium
-
-RUN apt-get clean && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends git
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends procps
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends sudo
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends fzf
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends zsh
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends man-db
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends unzip
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends gnupg2
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends gh
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends iptables
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends iproute2
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends dnsutils
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends aggregate
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends jq
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends python3 python3-pip python3-venv
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends build-essential
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends clangd
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends curl
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get install -y --no-install-recommends chromium
 
 # Toolchains and tools from the stages above
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
@@ -152,7 +219,7 @@ COPY bin/xclip /opt/cecli-tools/bin/xclip
 COPY --from=rust /home/node/.cargo /home/node/.cargo
 COPY --from=rust /home/node/.rustup /home/node/.rustup
 COPY --from=golang /usr/local/go /usr/local/go
-COPY --from=golang /home/node/go /home/node/go
+COPY --from=golang /home/node/go/bin /home/node/go/bin
 COPY --from=golang /home/node/ddocs/ddocs /usr/local/bin/ddocs
 COPY --from=lean /home/node/.elan /home/node/.elan
 COPY --from=julia --chown=node:node /home/node/.juliaup /home/node/.juliaup
