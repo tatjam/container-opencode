@@ -95,6 +95,11 @@ Host tooling:
   A shared \$AGENTS_DIR (default ~/.agents) is mounted at ~/.agents for every
   harness, e.g. to keep one skills directory across them.
 
+  The agent Julia toolchain uses a separate juliaup depot mounted from
+  \$JULIA_DEPOT_DIR (default ~/.julia-agents) at ~/.julia, keeping versions and
+  precompiled caches persistent across containers without touching the host's
+  own ~/.julia.
+
 Checkpointing:
   To save the current container state as an image, find the running container
   and commit it:
@@ -394,6 +399,13 @@ generate_compose_override() {
   local agents_dir="${AGENTS_DIR:-$HOME/.agents}"
   mkdir -p "$agents_dir"
   config_mounts+="      - ${agents_dir}:/home/node/.agents"$'\n'
+
+  # Agent-only Julia depot: installed versions plus packages, artifacts,
+  # registries and precompiled caches. Keep it separate from the host's own
+  # ~/.julia so the agent toolchain is isolated but still persistent.
+  local julia_depot="${JULIA_DEPOT_DIR:-$HOME/.julia-agents}"
+  mkdir -p "$julia_depot"
+  config_mounts+="      - ${julia_depot}:/home/node/.julia"$'\n'
 
   # Explicit harness arguments win over .agents_start.sh
   local start_mount=""

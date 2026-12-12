@@ -65,9 +65,21 @@ USER node
 RUN curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:stable
 
 # ---- Julia via juliaup ----
+# Bake in only the juliaup launcher. Julia versions and the package/cache depot
+# live in a separate agent depot mounted from the host (default
+# ~/.julia-agents, see opencode-container), so nothing is downloaded at build
+# time and the host toolchain stays untouched.
 FROM docker.io/library/node:20 AS julia
-USER node
-RUN curl -fsSL https://install.julialang.org | sh -s -- -y
+ARG JULIAUP_VERSION=1.24.0
+RUN curl -fsSL "https://github.com/JuliaLang/juliaup/releases/download/v${JULIAUP_VERSION}/juliaup-${JULIAUP_VERSION}-x86_64-unknown-linux-musl-portable.tar.gz" \
+      | tar -xz -C /tmp \
+  && mkdir -p /home/node/.juliaup/bin \
+  && mv /tmp/julia /home/node/.juliaup/bin/julialauncher \
+  && mv /tmp/juliaup /home/node/.juliaup/bin/juliaup \
+  && ln -s /home/node/.juliaup/bin/julialauncher /home/node/.juliaup/bin/julia \
+  && rm -f /tmp/juliaupgui \
+  && printf '%s\n' '{"StartupSelfUpdateInterval":0,"ModifyPath":false,"JuliaupChannel":"release"}' \
+      > /home/node/.juliaup/juliaupself.json
 
 # ---- aven task manager ----
 FROM docker.io/library/node:20 AS aven
@@ -143,7 +155,7 @@ COPY --from=golang /usr/local/go /usr/local/go
 COPY --from=golang /home/node/go /home/node/go
 COPY --from=golang /home/node/ddocs/ddocs /usr/local/bin/ddocs
 COPY --from=lean /home/node/.elan /home/node/.elan
-COPY --from=julia /home/node/.juliaup /home/node/.juliaup
+COPY --from=julia --chown=node:node /home/node/.juliaup /home/node/.juliaup
 COPY --from=aven /home/node/.local /home/node/.local
 COPY --from=nim /home/node/.choosenim /home/node/.choosenim
 COPY --from=nim /home/node/.nimble /home/node/.nimble
@@ -170,8 +182,9 @@ RUN mkdir -p /workspace /home/node/.opencode /home/node/.cecli \
   /home/node/.config/opencode \
   /home/node/.local/share/opencode \
   /home/node/.local/state/opencode \
+  /home/node/.julia \
   /home/node/.cache/uv && \
-  chown -R node:node /workspace /home/node/.opencode /home/node/.cecli /home/node/.config /home/node/.local /home/node/.cache && \
+  chown -R node:node /workspace /home/node/.opencode /home/node/.cecli /home/node/.config /home/node/.local /home/node/.julia /home/node/.cache && \
   chown -R node:node /usr/local/share/uv-tools /opt/cecli-tools && \
   chown node:node /usr/local/bin
 
