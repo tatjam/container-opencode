@@ -35,7 +35,7 @@ Options:
                     are reused from cache)
   -h, --help        Show this help message and exit
   -i, --image NAME  Use the given container image instead of building one
-  --harness NAME    Harness to run: opencode (default), cecli or pi
+  --harness NAME    Harness to run: opencode (default) or pi
   --git-name NAME   Set git user.name inside the container (default: the git
                     identity for the target directory on the host)
   --git-email EMAIL Set git user.email inside the container (default: the git
@@ -70,10 +70,6 @@ Harnesses:
   opencode  Runs the OpenCode CLI. Host config, data and state are read from
             ~/.config/opencode, ~/.opencode/share and ~/.opencode/state.
             Project state is kept in .opencode/ in the workspace.
-  cecli     Runs the cecli CLI. Host config and state are read from
-            ~/.config/cecli (mounted at ~/.cecli in the container) and
-            ~/.cecli.conf.yml. Project state is kept in .cecli/ in the
-            workspace.
   pi        Runs the Pi coding agent. Host config and state are read from
             ~/.config/pi (mounted at ~/.pi/ in the container).
             Project state is kept in .pi/ in the workspace.
@@ -376,13 +372,6 @@ generate_compose_override() {
       harness_program="opencode"
       harness_default_args=(--auto)
       ;;
-    cecli)
-      config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.config/cecli:/home/node/.cecli"$'\n'
-      if [[ -f "${OPENCODE_CONFIG_DIR:-$HOME}/.cecli.conf.yml" ]]; then
-        config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.cecli.conf.yml:/home/node/.cecli.conf.yml:ro"$'\n'
-      fi
-      harness_program="cecli"
-      ;;
     pi)
       config_mounts+="      - ${OPENCODE_CONFIG_DIR:-~}/.config/pi:/home/node/.pi"$'\n'
       harness_program="pi"
@@ -606,10 +595,9 @@ fi
 # Validate harness and pick its workspace-local state directory
 case "$HARNESS" in
   opencode) STATE_DIR=".opencode" ;;
-  cecli) STATE_DIR=".cecli" ;;
   pi) STATE_DIR=".pi" ;;
   *)
-    echo "Error: unknown harness: $HARNESS (expected opencode, cecli or pi)" >&2
+    echo "Error: unknown harness: $HARNESS (expected opencode or pi)" >&2
     exit 1
     ;;
 esac
